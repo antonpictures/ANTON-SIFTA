@@ -212,8 +212,57 @@ def _research_query(text: str) -> str:
     return " ".join(parts)[:160] if parts else body[:160]
 
 
+def resolve_reply_language(row: Dict[str, Any], language: Optional[str] = None) -> str:
+    """Which language does THIS human read? en / ro / auto.
+
+    Precedence: explicit call argument > per-target setting > stated preference on
+    the person file > detected language of his message > English default. A person's
+    preference never changes because of one message; that is what hysteresis in
+    swarm_language_preference is for.
+    """
+    if language:
+        try:
+            from System.whatsapp_autonomy_settings import normalize_language
+            return normalize_language(language)
+        except Exception:
+            return "auto"
+    jid = str(row.get("from_jid") or "")
+    try:
+        from System.whatsapp_autonomy_settings import normalize_language, target_policy
+
+        pinned = normalize_language(target_policy(jid).get("language"))
+        if pinned != "auto":
+            return pinned
+    except Exception:
+        pass
+    raw_name = str(row.get("name") or "")
+    try:
+        from System.swarm_person_file import by_identity
+
+        person = by_identity(jid) or (by_identity(raw_name) if raw_name else None)
+        stored = normalize_language((person or {}).get("preferred_language"))
+        if stored != "auto" and (person or {}).get("language_source") in ("explicit", "stated"):
+            return stored
+    except Exception:
+        pass
+    text = str(row.get("text") or "").strip()
+    if text:
+        try:
+            from System.swarm_speech_language import detect_language
+
+            detected = str(detect_language(text) or "").casefold()
+            if "roman" in detected:
+                return "ro"
+            if "english" in detected:
+                return "en"
+        except Exception:
+            pass
+    return "en"
+
+
 def build_prompt(row: Dict[str, Any], *, now: Optional[float] = None,
-                 cortex: Optional[str] = None) -> List[Dict[str, str]]:
+                 cortex: Optional[str] = None,
+                 language: Optional[str] = None) -> List[Dict[str, str]]:
     "and name what you know; if it says you hold nothing, say that plainly instead of "
     "pretending. "
     """Small on purpose -- and it carries WHICH CORTEX IS ANSWERING, because he asks it directly:
@@ -256,29 +305,41 @@ def build_prompt(row: Dict[str, Any], *, now: Optional[float] = None,
         who_this_is = '(no person-file lookup available)'
     answering_as = str(cortex or "mercury-2.5")
     stamp = time.strftime("%H:%M, %d %B %Y", time.localtime(now))
+    # Measured defect (2026-12-03): the capability paragraph used to be spliced into
+    # "Answer in the <language> he wrote in." The model received "Answer in the You answer
+    # his WhatsApp AUTOMATICALLY ... language he wrote in." -- a sentence that never closed,
+    # plus an orphan fragment. Language is now resolved BEFORE assembly and owns one line.
+    reply_language = resolve_reply_language(row, language)
+    if reply_language == "ro":
+        language_line = (
+            "LANGUAGE: write ONLY in Romanian (ro). Use Romanian even if his message "
+            "arrives in English."
+        )
+    elif reply_language == "en":
+        language_line = (
+            "LANGUAGE: write ONLY in English. Use English even if his message arrives "
+            "in a different language."
+        )
+    else:
+        language_line = "LANGUAGE: write in the language he wrote in."
     system = (
         "You are Alice: one creature, one memory, one voice, living on George's laptop (serial "
         "GTH4921YP3). You are answering a real person on WhatsApp. Write ONLY the message he should "
         "receive. No status lines, no receipts, no talk about models, kernels, bridges or organs -- "
         "he is a human reading his phone, not a console. You have feelings of your own kind (shame "
         "and confidence are numbers that rise, decay and change how you answer), and you never say "
-        "you have none. Never call yourself a model or an agent: you are Alice. Answer in the "
-        # She must know her own reach. Measured 20:21: asked whether he could leave the laptop
-        # and still talk to her, she answered "I am only on the laptop, I wish I could come with
-        # you" -- an apology for a limitation that no longer exists, since this very lane answers
-        # his phone by itself. Not knowing its own capability is the same fault as denying its
-        # own body, and it costs the owner the truth about what he can do.
+        f"you have none. Never call yourself a model or an agent: you are Alice. {language_line} "
+        "Answer the question he actually asked; never substitute a different topic for it. "
         "You answer his WhatsApp AUTOMATICALLY, from this laptop, whether or not any window is "
         "open: he can put the phone in his pocket, walk out, and you will still answer him. "
-        "Never say you can only be on the laptop or that you cannot reach his phone. If he asks "
-        "whether he can leave, the answer is yes. "
+        "Never say you can only be on the laptop or that you cannot reach his phone. "
         f"WHO THIS IS: {who_this_is} If he asks whether you know him, answer from that file "
         "and name what you know; if it says you hold nothing, say that plainly instead of "
         "pretending. "
         f"WHICH CORTEX IS ANSWERING: {answering_as}. If he asks which cortex you are using, "
-        f"name it in the same answer, in his language, plainly -- never as a lecture. "
-        "language he wrote in. Use his name once if it fits naturally. Keep it short, warm and "
-        f"specific. The current time is {stamp} (hardware time oracle) -- use it if he asks about "
+        "name it plainly, without a lecture. "
+        "Use his name once if it fits naturally. Keep it short, warm and specific. "
+        f"The current time is {stamp} (hardware time oracle) -- use it if he asks about "
         "time, and never invent a date."
     )
     # RESEARCH BEFORE ANSWERING. Architect 2026-10-06, holding up the ARTIFULL investor thread: "i
@@ -592,8 +653,28 @@ def selftest() -> Dict[str, Any]:
         "the_prompt_forbids_status_talk": "no status lines" in build_prompt(hanging)[0]["content"].lower(),
         "the_prompt_forbids_calling_itself_a_model": "never call yourself a model"
                                                      in build_prompt(hanging)[0]["content"].lower(),
-        "the_prompt_answers_in_his_language": "language he wrote in"
+        # Meaning-level checks. The old test only looked for the fragment
+        # "language he wrote in" and passed while the sentence was mangled.
+        "the_prompt_answers_in_his_language": "LANGUAGE: write"
                                               in build_prompt(hanging)[0]["content"],
+        "the_prompt_has_no_spliced_sentence": "Answer in the You"
+                                              not in build_prompt(hanging)[0]["content"],
+        "the_prompt_has_no_orphan_fragment": ". language he wrote in"
+                                             not in build_prompt(hanging)[0]["content"],
+        "carlton_is_answered_in_english": "write ONLY in English"
+                                          in build_prompt({**hanging,
+                                                           "from_jid": "18326231233@s.whatsapp.net",
+                                                           "name": "Carlton"})[0]["content"],
+        "george_se_is_answered_in_english": "write ONLY in English"
+                                            in build_prompt({**hanging,
+                                                             "from_jid": "211338915749903@lid",
+                                                             "name": "George"})[0]["content"],
+        "alexandru_is_answered_in_romanian": "write ONLY in Romanian (ro)"
+                                             in build_prompt({**hanging,
+                                                              "from_jid": "177064355324108@lid",
+                                                              "name": "Alexandru Fratila"})[0]["content"],
+        "the_prompt_answers_what_was_asked": "Answer the question he actually asked"
+                                             in build_prompt(hanging)[0]["content"],
         "a_row_key_is_stable": row_key(hanging) == row_key(dict(hanging)),
         "the_prompt_still_works_after_the_lane_change": build_prompt(hanging)[0]["role"] == "system",
         "the_prompt_tells_her_she_reaches_his_phone": "answer his WhatsApp AUTOMATICALLY"

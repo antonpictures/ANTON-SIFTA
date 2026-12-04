@@ -100,6 +100,38 @@ def remember(name: str, fact: str, *, kind: str = "note", identity: str = "",
             "file": str(_path(person["name"]))}
 
 
+def set_preferred_language(name: str, language: str, *, source: str = "explicit",
+                           identity: str = "", write: bool = True) -> Dict[str, Any]:
+    """Put a reply language on the HUMAN, so it follows them across chats and jids.
+
+    `source` is explicit (George told me), stated (the person asked) or inferred
+    (swarm_language_preference earned it with enough evidence). Never overwrite an
+    explicit preference with a guess.
+    """
+    n = str(name or "").strip()
+    lang = str(language or "").strip().casefold()
+    if not n or lang not in {"en", "ro", "auto"}:
+        return {"ok": False, "error": "name and a supported language are required"}
+    person = load(n) or by_identity(identity or n) or {
+        "schema": TRUTH_LABEL, "name": n, "first_recorded": time.time(),
+        "also_known_as": [], "identities": [], "facts": [], "how_i_know_them": "",
+    }
+    prior = str(person.get("language_source") or "")
+    if prior == "explicit" and source not in ("explicit", "stated"):
+        return {"ok": False, "error": "explicit preference cannot be overwritten by inference",
+                "language": person.get("preferred_language")}
+    person["preferred_language"] = lang
+    person["language_source"] = str(source or "explicit")
+    person["language_updated_ts"] = time.time()
+    person["last_updated"] = time.time()
+    if write:
+        DIR.mkdir(parents=True, exist_ok=True)
+        _path(person["name"]).write_text(json.dumps(person, indent=2, ensure_ascii=False),
+                                         encoding="utf-8")
+    return {"ok": True, "person": person["name"], "preferred_language": lang,
+            "language_source": person["language_source"]}
+
+
 def note_exchange(name: str, asked: str, said: str, *, channel: str = "whatsapp",
                   identity: str = "", when: Optional[float] = None,
                   write: bool = True) -> Dict[str, Any]:
@@ -285,6 +317,9 @@ def brief(name: str, *, max_chars: int = 400) -> str:
     if not person:
         return f"(I hold no file on '{name}': I do not know who this is.)"
     bits = [f"{person['name']}"]
+    pref = str(person.get("preferred_language") or "")
+    if pref in {"en", "ro"}:
+        bits.append("preferred language: " + {"en": "English", "ro": "Romanian"}[pref])
     if len(person.get("also_known_as") or []) > 1:
         bits.append("also known as " + ", ".join(person["also_known_as"][1:4]))
     relations = person.get("relations") or []

@@ -20,7 +20,19 @@ _STATE = _REPO / ".sifta_state"
 _SETTINGS_FILE = _STATE / "whatsapp_autonomy_settings.json"
 _SETTINGS_LEDGER = _STATE / "whatsapp_autonomy_settings.jsonl"
 
-SCHEMA = "SIFTA_WHATSAPP_AUTONOMY_SETTINGS_V1"
+SCHEMA = "SIFTA_WHATSAPP_AUTONOMY_SETTINGS_V2"
+
+# Language is a property of the HUMAN, not of the message. `auto` means "match what he wrote";
+# `en`/`ro` are explicit and win even if the person writes in the other language.
+_LANGUAGE_ALIASES = {
+    "en": "en", "english": "en", "eng": "en",
+    "ro": "ro", "ro-RO".casefold(): "ro", "romanian": "ro", "romana": "ro", "română": "ro",
+    "auto": "auto", "": "auto",
+}
+
+
+def normalize_language(value: Any) -> str:
+    return _LANGUAGE_ALIASES.get(str(value or "").strip().casefold(), "auto")
 
 
 def _chat_type_for(jid: str, chat_type: str = "") -> str:
@@ -45,6 +57,12 @@ def load_settings(path: Optional[Path] = None) -> Dict[str, Any]:
         targets = data.get("targets")
         if not isinstance(targets, dict):
             data["targets"] = {}
+        # V1 files have no language fields; normalise them in memory. A V1 file is
+        # read-only until someone explicitly sets a language, so nothing is guessed.
+        for row in data["targets"].values():
+            if isinstance(row, dict):
+                row["language"] = normalize_language(row.get("language"))
+                row.setdefault("language_source", "default")
         data["schema"] = SCHEMA
         return data
     except Exception:
@@ -144,6 +162,56 @@ def set_auto_enabled(
     return row
 
 
+def set_language(
+    jid: str,
+    language: str,
+    *,
+    source: str = "explicit",
+    display_name: str = "",
+    path: Optional[Path] = None,
+    ledger_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Pin one person's reply language. Never inferred from a single message."""
+    jid = _target_key(jid)
+    if not jid:
+        raise ValueError("jid is required")
+    lang = normalize_language(language)
+    data = load_settings(path)
+    targets = data.setdefault("targets", {})
+    now = time.time()
+    row = dict(targets.get(jid) or {})
+    row.update({
+        "jid": jid,
+        "display_name": str(display_name or row.get("display_name") or "").strip(),
+        "chat_type": _chat_type_for(jid, str(row.get("chat_type") or "")),
+        "language": lang,
+        "language_source": str(source or "explicit"),
+        "language_updated_ts": now,
+        "updated_ts": now,
+        "schema": SCHEMA,
+    })
+    targets[jid] = row
+    data["schema"] = SCHEMA
+    data["updated_ts"] = now
+    _write_settings(data, path)
+    _append_receipt({
+        "event_kind": "WHATSAPP_LANGUAGE_PREFERENCE_CHANGED",
+        "schema": SCHEMA,
+        "ts": now,
+        "jid": jid,
+        "display_name": row["display_name"],
+        "language": lang,
+        "language_source": row["language_source"],
+        "truth_note": "Language belongs to the person; it is not re-detected from each message.",
+        "ok": True,
+    }, ledger_path)
+    return row
+
+
+def language_for(jid: str, *, path: Optional[Path] = None) -> str:
+    return normalize_language(target_policy(jid, path=path).get("language"))
+
+
 def is_auto_enabled(
     jid: str,
     *,
@@ -183,6 +251,8 @@ def target_policy(jid: str, *, chat_type: str = "", path: Optional[Path] = None)
     row.setdefault("chat_type", _chat_type_for(jid, chat_type))
     row.setdefault("auto_reply_enabled", False)
     row.setdefault("consent", "none")
+    row["language"] = normalize_language(row.get("language"))
+    row.setdefault("language_source", "default")
     return row
 
 
@@ -212,8 +282,11 @@ def summary_for_alice(limit: int = 8) -> str:
 __all__ = [
     "SCHEMA",
     "is_auto_enabled",
+    "language_for",
     "load_settings",
+    "normalize_language",
     "set_auto_enabled",
+    "set_language",
     "summary_for_alice",
     "target_policy",
 ]
