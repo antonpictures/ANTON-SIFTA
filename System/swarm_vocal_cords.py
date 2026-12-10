@@ -83,6 +83,29 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, List, Optional, Protocol, Tuple
 
+try:
+    from System import mic_gate
+except Exception:  # script-style runs (System/ on sys.path)
+    try:
+        import mic_gate
+    except Exception:
+        mic_gate = None
+
+def _gate_enter():
+    return mic_gate.enter_speaking() if mic_gate else None
+
+def _gate_exit(tok) -> None:
+    if mic_gate:
+        mic_gate.exit_speaking(tok)
+
+def _note_spoken(text: str) -> None:
+    if mic_gate:
+        try:
+            mic_gate.note_spoken(text)
+        except Exception:
+            pass
+
+
 MODULE_VERSION = "2026-04-19.v1"
 
 _REPO = Path(__file__).resolve().parent.parent
@@ -138,6 +161,7 @@ class VoiceBackend(Protocol):
     name: str  # short backend identifier, for logs and ledger
 
     def speak(self, text: str, params: Optional[VoiceParams] = None) -> bool:
+        _note_spoken(text)
         """Speak `text` with `params`. Returns True iff actually emitted."""
         ...
 
@@ -215,11 +239,15 @@ class CosyVoice2Backend:
     def _play_wav(self, wav_path: Path) -> bool:
         if shutil.which("afplay"):
             try:
-                proc = subprocess.run(
-                    ["afplay", str(wav_path)],
-                    capture_output=True,
-                    timeout=self._timeout_s,
-                )
+                _tok = _gate_enter()
+                try:
+                    proc = subprocess.run(
+                        ["afplay", str(wav_path)],
+                        capture_output=True,
+                        timeout=self._timeout_s,
+                    )
+                finally:
+                    _gate_exit(_tok)
                 if proc.returncode == 0:
                     return True
                 stderr = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else str(proc.stderr or "")
@@ -243,13 +271,18 @@ class CosyVoice2Backend:
             arr = np.frombuffer(frames, dtype=np.int16)
             if channels > 1:
                 arr = arr.reshape(-1, channels)
-            sd.play(arr, samplerate=sample_rate, blocking=True)
+            _tok = _gate_enter()
+            try:
+                sd.play(arr, samplerate=sample_rate, blocking=True)
+            finally:
+                _gate_exit(_tok)
             return True
         except Exception as exc:
             _log_failure("cosyvoice2_sounddevice", exc, backend=self.name)
             return False
 
     def speak(self, text: str, params: Optional[VoiceParams] = None) -> bool:
+        _note_spoken(text)
         if not text or not text.strip():
             return False
         template = self._command_template()
@@ -438,6 +471,7 @@ class MacSayBackend:
         return en[0].name
 
     def speak(self, text: str, params: Optional[VoiceParams] = None) -> bool:
+        _note_spoken(text)
         # Round 111 — every False return now records WHY into
         # self._last_failure_reason so the widget can show a real diagnostic
         # instead of the generic "voice backend macsay returned no speech".
@@ -461,9 +495,13 @@ class MacSayBackend:
 
         with self._lock:
             try:
-                proc = subprocess.run(
-                    cmd, capture_output=True, timeout=self._timeout_s,
-                )
+                _tok = _gate_enter()
+                try:
+                    proc = subprocess.run(
+                        cmd, capture_output=True, timeout=self._timeout_s,
+                    )
+                finally:
+                    _gate_exit(_tok)
                 if proc.returncode == 0:
                     self._last_failure_reason = ""
                     return True
@@ -623,7 +661,11 @@ class PiperBackend:
             failures: List[str] = []
             for dev_idx, label in candidates:
                 try:
-                    sd.play(arr, samplerate=sample_rate, blocking=True, device=dev_idx)
+                    _tok = _gate_enter()
+                    try:
+                        sd.play(arr, samplerate=sample_rate, blocking=True, device=dev_idx)
+                    finally:
+                        _gate_exit(_tok)
                     return True
                 except Exception as exc:
                     failures.append(f"{label}: {exc}")
@@ -654,9 +696,13 @@ class PiperBackend:
             if player is None:
                 return False
             try:
-                proc = subprocess.run(
-                    player, capture_output=True, timeout=self._timeout_s,
-                )
+                _tok = _gate_enter()
+                try:
+                    proc = subprocess.run(
+                        player, capture_output=True, timeout=self._timeout_s,
+                    )
+                finally:
+                    _gate_exit(_tok)
                 if proc.returncode == 0:
                     return True
                 stderr = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else str(proc.stderr or "")
@@ -676,6 +722,7 @@ class PiperBackend:
             return False
 
     def speak(self, text: str, params: Optional[VoiceParams] = None) -> bool:
+        _note_spoken(text)
         if not text or not text.strip():
             return False
         if not self.is_available():
@@ -745,6 +792,7 @@ class NullBackend:
                           quality="standard", backend=self.name)]
 
     def speak(self, text: str, params: Optional[VoiceParams] = None) -> bool:
+        _note_spoken(text)
         self._spoken_log.append((time.time(), text))
         return not self._silent
 

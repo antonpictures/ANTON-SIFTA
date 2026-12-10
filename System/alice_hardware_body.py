@@ -71,6 +71,10 @@ import hashlib
 import os
 import re
 import subprocess
+try:
+    import mic_gate
+except Exception:
+    mic_gate = None
 import sys
 import time
 import uuid
@@ -856,7 +860,9 @@ def say(text: str, voice: Optional[str] = None) -> Dict[str, Any]:
                     candidate = sig_dir / f"{fname}{ext}"
                     if candidate.exists():
                         try:
-                            subprocess.Popen(["afplay", str(candidate)], start_new_session=True)
+                            _proc = subprocess.Popen(["afplay", str(candidate)], start_new_session=True)
+                            if mic_gate:
+                                mic_gate.hold_and_note(_proc, text)
                             res = {"ok": True, "pid": None, "len": len(text), "voice": "signature", "clip": str(candidate), "method": "pregen_clip"}
                             _log("say", "voice_signature", {"text": text, "clip": str(candidate)}, res)
                             return res
@@ -867,7 +873,9 @@ def say(text: str, voice: Optional[str] = None) -> Dict[str, Any]:
             candidate = sig_dir / f"{text[:50].replace(' ', '_').replace('.', '').lower()}{ext}"
             if candidate.exists():
                 try:
-                    subprocess.Popen(["afplay", str(candidate)], start_new_session=True)
+                    _proc = subprocess.Popen(["afplay", str(candidate)], start_new_session=True)
+                    if mic_gate:
+                        mic_gate.hold_and_note(_proc, text)
                     res = {"ok": True, "pid": None, "len": len(text), "voice": "signature", "clip": str(candidate), "method": "pregen_clip"}
                     _log("say", "voice_signature", {"text": text, "clip": str(candidate)}, res)
                     return res

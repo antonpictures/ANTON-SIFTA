@@ -9,6 +9,10 @@ from __future__ import annotations
 
 import subprocess
 import sys
+try:
+    import mic_gate
+except Exception:
+    mic_gate = None
 
 VOICE = "en-US-AvaNeural"  # Microsoft Edge neural — natural female voice, local
 
@@ -51,7 +55,14 @@ def speak(text: str, out_mp3: str = "/tmp/alice_tts_reply.mp3") -> str:
          "-c:a", "pcm_s16le", wav],
         check=True, timeout=30, capture_output=True,
     )
-    subprocess.run(["afplay", wav], check=True, timeout=60, capture_output=True)
+    _tok = mic_gate.enter_speaking() if mic_gate else None
+    try:
+        if mic_gate:
+            mic_gate.note_spoken(text)
+        subprocess.run(["afplay", wav], check=True, timeout=60, capture_output=True)
+    finally:
+        if mic_gate:
+            mic_gate.exit_speaking(_tok)
     return out_mp3
 
 

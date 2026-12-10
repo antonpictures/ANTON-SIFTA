@@ -20,12 +20,17 @@ import base64
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 import urllib.request
 import urllib.error
 from pathlib import Path
+try:
+    import mic_gate
+except Exception:
+    mic_gate = None
 
 REPO = Path(__file__).resolve().parents[1]
 STATE = REPO / ".sifta_state"
@@ -51,6 +56,17 @@ def _log(msg: str) -> None:
 
 
 def capture_audio(seconds: int) -> bool:
+    # Half-duplex: never record while she is speaking (her voice would feed
+    # back as the owner's). If she starts mid-capture, discard the sample.
+    epoch_before = None
+    if mic_gate is not None:
+        try:
+            if not mic_gate.wait_for_mic(timeout_s=2.0):
+                _log("mic gated: she is speaking, capture skipped")
+                return False
+            epoch_before = mic_gate.speaking_epoch()
+        except Exception:
+            epoch_before = None
     try:
         # sox: record from default input, 16kHz mono 16-bit, trim to N seconds
         subprocess.run(
@@ -58,7 +74,15 @@ def capture_audio(seconds: int) -> bool:
              "trim", "0", str(seconds)],
             timeout=seconds + 10, capture_output=True,
         )
-        return AUDIO_TMP.exists() and AUDIO_TMP.stat().st_size > 1000
+        ok = AUDIO_TMP.exists() and AUDIO_TMP.stat().st_size > 1000
+        if ok and epoch_before is not None and mic_gate is not None:
+            try:
+                if mic_gate.capture_was_interrupted(epoch_before):
+                    _log("capture overlapped her voice — discarded")
+                    return False
+            except Exception:
+                pass
+        return ok
     except Exception as e:
         _log(f"audio capture failed: {e}")
         return False
@@ -106,11 +130,19 @@ def omni_perceive(transcript: str, window: dict, images_b64: list | None = None,
     try:
         prompt = (
             "You are the room's perception organ for Alice (the laptop organism). "
-            "In one or two short sentences, summarize what is happening right now: "
-            "who is present (George?, the owner — the person in the webcam is George, not Alice) "
-            "and what they're doing, what is visible on the screen, "
-            "what was audible, system state, and anything notable. Be concrete and brief. "
-            "Images (if any): first = webcam view of the room, second = screen capture. "
+            "Images (if any) arrive in this fixed order and MUST NOT be swapped:\n"
+            "[camera:front] = first image = a physical webcam on this Mac; this is the room.\n"
+            "[screen:display0] = second image = pixels on a display; any person, place or "
+            "event in it is not in the room and is not an action by the operator.\n"
+            "Name the source when you mention what it shows. The operator (George, the owner) "
+            "is the person at the machine, visible only in the camera frame — never in the "
+            "screen frame. 'I' is this machine and its organism, never the operator and never "
+            "a person in a frame. Do not describe the screen as the room or the room as the "
+            "screen.\n"
+            "In one or two short sentences: what the camera frame shows, what the screen "
+            "frame shows, what was audible, system state, anything notable. Be concrete.\n"
+            "Audio is ambient room audio unless it directly addresses Alice; do not write "
+            "news or video audio as if the operator said it.\n"
             f"Audio transcript: {transcript or '(silence)'}. "
             f"Active window: {window.get('app')} — {window.get('window')}. "
             f"System vitals: {vitals or {}}."
@@ -140,15 +172,43 @@ def omni_perceive(transcript: str, window: dict, images_b64: list | None = None,
         return f"Window: {window.get('app')} — {window.get('window')}"
 
 
-def append_ambient(transcript: str, ts: float) -> None:
+_MEDIA_WINDOW_RE = re.compile(
+    r"youtube|instagram|tiktok|netflix|spotify|apple tv|quicktime|vlc|"
+    r"facebook|twitch|paused|playing|video",
+    re.I,
+)
+
+
+def ambient_source_class(window: dict) -> str:
+    """Label what kind of room audio this is, before it enters memory.
+
+    A TV or a browser video playing in the room is NOT the Architect speaking.
+    Without this tag the Journal acquired news bulletins as if Alice had
+    witnessed them. This is a heuristic from the active window, so the row
+    also records how the label was inferred.
+    """
+    title = " ".join(str(window.get(k) or "") for k in ("app", "window"))
+    return "ambient:tv" if _MEDIA_WINDOW_RE.search(title) else "ambient:room"
+
+
+def append_ambient(transcript: str, ts: float, source_class: str = "ambient:room") -> None:
     if not transcript:
         return
+    try:
+        from System.swarm_auditory_cortex import _is_repetition_loop
+        if _is_repetition_loop(transcript):
+            _log("ambient transcript rejected: repetition loop")
+            return
+    except Exception:
+        pass
     try:
         STATE.mkdir(parents=True, exist_ok=True)
         import hashlib
         row = {
             "ts": ts,
             "source": "perception_heartbeat",
+            "source_class": source_class,
+            "source_inference": "active_window_heuristic",
             "source_ts": ts,
             "truth_label": "AMBIENT_ROOM_TRANSCRIPT_V1",
             "text": transcript,
@@ -234,6 +294,13 @@ def beat() -> dict:
 
     audio_ok = capture_audio(8)
     transcript = transcribe_audio() if audio_ok else ""
+    if transcript and mic_gate is not None:
+        try:
+            if mic_gate.is_self_echo(transcript):
+                _log(f"self-echo dropped: {transcript[:80]!r}")
+                transcript = ""
+        except Exception:
+            pass
     _log(f"transcript: {transcript[:120]!r}")
 
     video_ok = capture_video_frame()
@@ -272,6 +339,7 @@ def beat() -> dict:
             "window": window.get("window"),
             "ts": window.get("ts"),
         },
+        "audio_source_class": ambient_source_class(window),
         "system_vitals": vitals,
         "screenshot_path": img_path,
         "webcam_path": ("/tmp/perception_heartbeat_cam.png" if cam_ok else None),
@@ -284,7 +352,7 @@ def beat() -> dict:
     except Exception as e:
         _log(f"write latest_perception failed: {e}")
 
-    append_ambient(transcript, ts)
+    append_ambient(transcript, ts, source_class=ambient_source_class(window))
     _log("beat done")
     return perception
 
